@@ -2,7 +2,7 @@ venv/
 __pycache__/
 *.pyc
 *.db
-.env
-n8n-data/
 *.db-wal
 *.db-shm
+.env
+n8n-data/

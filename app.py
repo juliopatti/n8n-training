@@ -1,3 +1,32 @@
+"""
+Laboratório de Pagamento Fake — versão final.
+
+Arquitetura:
+  - Banco de NEGÓCIO (lab.db): orders, financial_entries, payments_processed.
+    Transações atômicas acontecem aqui.
+  - Banco de OBSERVABILIDADE (lab_ops.db): executions.
+    Status sobrevive ao rollback do banco de negócio.
+
+Segurança:
+  - Endpoints /webhook e /retry exigem header
+    'Authorization: Bearer <token>'.
+  - Token vem do .env (variável WEBHOOK_TOKEN).
+  - Sem token correto: 401. App nem sobe se WEBHOOK_TOKEN não estiver
+    configurado.
+
+Resiliência:
+  - Idempotência por payment_id (PRIMARY KEY em payments_processed).
+  - Transação atômica: 1 commit no final, rollback no erro.
+  - IntegrityError tratado como replay idempotente (race condition).
+  - Endpoint /retry/<execution_id> pra retentar falhas.
+  - SQLite em WAL mode pra concorrência saudável.
+
+Endpoints:
+  GET  /health                       — liveness
+  POST /webhook                      — recebe pagamento
+  POST /retry/<execution_id>         — retenta execução
+  GET  /executions/<execution_id>    — consulta status
+"""
 import os
 import sqlite3
 import uuid
@@ -6,22 +35,37 @@ from datetime import datetime, timezone
 from flask import Flask, request, jsonify
 from dotenv import load_dotenv
 
+# Carrega o .env. Se a variável já estiver no ambiente do SO, ela vence
+# (útil em produção, onde a config vem do cofre, não do arquivo).
 load_dotenv()
 
-APP_PORT    = int(os.environ.get("APP_PORT", 8000))
-APP_HOST    = os.environ.get("APP_HOST", "127.0.0.1")
-# Dois bancos separados: um para negócio, outro para observabilidade.
-DB_PATH     = os.environ.get("DB_PATH", "lab.db")
-DB_OPS_PATH = os.environ.get("DB_OPS_PATH", "lab_ops.db")
+APP_PORT      = int(os.environ.get("APP_PORT", 8000))
+APP_HOST      = os.environ.get("APP_HOST", "127.0.0.1")
+DB_PATH       = os.environ.get("DB_PATH", "lab.db")
+DB_OPS_PATH   = os.environ.get("DB_OPS_PATH", "lab_ops.db")
+WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN")
+
+# Falha rápido: melhor não subir do que subir mal configurado.
+# 'change-me' é o placeholder do .env.example — se ainda está lá,
+# significa que o operador esqueceu de trocar.
+if not WEBHOOK_TOKEN or WEBHOOK_TOKEN == "change-me":
+    raise RuntimeError(
+        "WEBHOOK_TOKEN não definido (ou ainda é 'change-me'). "
+        "Edite o .env e defina um token aleatório."
+    )
 
 app = Flask(__name__)
 
 
+# =====================================================================
+# Conexões
+# =====================================================================
+
 def get_db():
     """
-    Conexão com o banco de NEGÓCIO (lab.db).
-    Aqui moram: orders, financial_entries, payments_processed.
-    Transações atômicas acontecem aqui.
+    Conexão com o banco de NEGÓCIO.
+    timeout=30: espera até 30s por um lock antes de desistir.
+    row_factory=Row: linhas se comportam como dicionário.
     """
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
@@ -30,51 +74,53 @@ def get_db():
 
 def get_ops_db():
     """
-    Conexão com o banco de OBSERVABILIDADE (lab_ops.db).
-    Aqui mora: executions. No Bloco 8, vai morar 'logs' também.
-
-    Como é um ARQUIVO SEPARADO, escritas aqui nunca competem
-    com a transação principal do banco de negócio.
+    Conexão com o banco de OBSERVABILIDADE.
+    Arquivo separado = lock independente = nunca compete com o banco
+    de negócio durante uma transação atômica.
     """
     conn = sqlite3.connect(DB_OPS_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 
+# =====================================================================
+# Inicialização do schema
+# =====================================================================
+
 def init_db():
     """
-    Inicializa OS DOIS bancos.
+    Cria tabelas e liga WAL nos dois bancos.
 
-    Cada arquivo SQLite recebe seu próprio PRAGMA. WAL é uma
-    configuração do arquivo, não da conexão.
+    PRAGMA journal_mode=WAL: Write-Ahead Logging. Em vez de bloquear
+    o banco inteiro durante escrita, usa um arquivo de log paralelo.
+    Permite mais concorrência. É config persistente do arquivo.
+
+    PRAGMA busy_timeout=30000: espera 30 segundos por lock.
     """
-    # ---------- Banco de negócio ----------
+    # ------- Banco de negócio -------
     conn = get_db()
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript("""
-        -- 'orders' = pedidos. Registro mestre do negócio.
+        -- pedidos: o registro mestre do negócio.
         CREATE TABLE IF NOT EXISTS orders (
-            order_id     TEXT PRIMARY KEY,   -- id técnico, prefixo 'ord_'
-            payment_id   TEXT NOT NULL,      -- id de negócio (vem do payload)
+            order_id     TEXT PRIMARY KEY,   -- id técnico, 'ord_xxxxxxxx'
+            payment_id   TEXT NOT NULL,      -- id de negócio (do payload)
             customer_id  TEXT NOT NULL,
             amount       REAL NOT NULL,
             created_at   TEXT NOT NULL
         );
 
-        -- 'financial_entries' = lançamentos contábeis.
-        -- Reflexo financeiro do pedido. Segundo passo do processamento.
+        -- lançamentos contábeis: o reflexo financeiro do pedido.
         CREATE TABLE IF NOT EXISTS financial_entries (
-            entry_id     TEXT PRIMARY KEY,   -- prefixo 'fin_'
+            entry_id     TEXT PRIMARY KEY,   -- 'fin_xxxxxxxx'
             order_id     TEXT NOT NULL,
             amount       REAL NOT NULL,
             created_at   TEXT NOT NULL
         );
 
-        -- 'payments_processed' = chave de idempotência.
-        -- payment_id como PRIMARY KEY: garantia estrutural do banco
-        -- contra duplicação. Não permite duas linhas com o mesmo
-        -- payment_id, independente do que o código tente.
+        -- chave de idempotência: payment_id como PRIMARY KEY garante
+        -- que o banco refuta duplicação, independente do código.
         CREATE TABLE IF NOT EXISTS payments_processed (
             payment_id          TEXT PRIMARY KEY,
             order_id            TEXT NOT NULL,
@@ -85,19 +131,18 @@ def init_db():
     conn.commit()
     conn.close()
 
-    # ---------- Banco de observabilidade ----------
+    # ------- Banco de observabilidade -------
     ops = get_ops_db()
     ops.execute("PRAGMA journal_mode=WAL")
     ops.execute("PRAGMA busy_timeout=30000")
     ops.executescript("""
-        -- 'executions' = uma linha por TENTATIVA de processar.
-        -- Status PENDING -> RUNNING -> SUCCESS/FAILED.
-        -- step = onde estamos agora (atualizado em tempo real!).
+        -- uma linha por TENTATIVA de processar.
+        -- step granular reflete em tempo real onde a execução está.
         CREATE TABLE IF NOT EXISTS executions (
-            execution_id    TEXT PRIMARY KEY,   -- prefixo 'exec_'
+            execution_id    TEXT PRIMARY KEY,   -- 'exec_xxxxxxxx'
             correlation_id  TEXT NOT NULL,      -- jornada de negócio
             payment_id      TEXT NOT NULL,
-            status          TEXT NOT NULL,
+            status          TEXT NOT NULL,      -- PENDING/RUNNING/SUCCESS/FAILED
             step            TEXT,
             error_message   TEXT,
             created_at      TEXT NOT NULL,
@@ -108,28 +153,27 @@ def init_db():
     ops.close()
 
 
+# =====================================================================
+# Helpers
+# =====================================================================
+
 def now_iso():
-    """Timestamp UTC em ISO 8601."""
+    """Timestamp UTC em ISO 8601 ('2026-05-20T18:30:00+00:00').
+    SEMPRE armazene em UTC; conversão é problema da apresentação."""
     return datetime.now(timezone.utc).isoformat()
 
 
 def new_id(prefix):
-    """Gera id aleatório com prefixo, ex.: 'ord_a3f9b2c1'."""
+    """Gera id aleatório, ex: 'ord_a3f9b2c1'.
+    uuid4 dá colisão praticamente impossível."""
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 def update_execution(execution_id, status, step=None, error_message=None):
     """
-    Atualiza status/step da execução no banco de OBSERVABILIDADE.
-
-    Como é arquivo separado do banco de negócio, esta função pode
-    ser chamada A QUALQUER MOMENTO, incluindo DENTRO da transação
-    principal — sem nenhum risco de lock.
-
-    Isso é importante: o 'step' fica granular DE VERDADE, refletindo
-    em tempo real onde o processamento está. Em produção, se a
-    requisição demora 2 segundos, você consegue dar um
-    GET /executions/<id> no meio e ver o passo atual.
+    Atualiza status da execução no banco de OBSERVABILIDADE.
+    Pode ser chamado a qualquer momento — banco separado, sem
+    risco de competir com a transação de negócio.
     """
     ops = get_ops_db()
     ops.execute(
@@ -142,15 +186,42 @@ def update_execution(execution_id, status, step=None, error_message=None):
     ops.close()
 
 
+# =====================================================================
+# Autenticação
+# =====================================================================
+
+def check_auth():
+    """
+    Valida header 'Authorization: Bearer <token>'.
+    Retorna None se autorizado, ou (response, status) pra devolver.
+    """
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return jsonify({"error": "missing Authorization header"}), 401
+    # auth[7:] pula os 7 chars de "Bearer "
+    token = auth[7:]
+    if token != WEBHOOK_TOKEN:
+        return jsonify({"error": "invalid token"}), 401
+    return None
+
+
+# =====================================================================
+# Núcleo do processamento
+# =====================================================================
+
 def process_payment(execution_id, correlation_id, payload, fail_after_order=False):
     """
-    Processa o pagamento. Reusado por /webhook e /retry.
-    Devolve (http_status_code, response_body_dict).
+    Processa o pagamento em transação atômica.
 
-    Estrutura:
-      - Idempotência (caminho rápido).
-      - Transação atômica em lab.db (3 INSERTs + commit no fim).
-      - Updates de status em lab_ops.db, livres durante a transação.
+    Fluxo:
+      1. Checa idempotência (caminho rápido).
+      2. Abre transação de negócio (3 INSERTs, 1 commit).
+      3. Em qualquer erro: rollback (apaga rascunho do negócio),
+         e atualiza execution com FAILED em conexão separada.
+      4. IntegrityError especificamente vira replay idempotente
+         (race loser).
+
+    Retorna (http_status_code, body_dict).
     """
     payment_id  = payload.get("payment_id")
     customer_id = payload.get("customer_id")
@@ -178,15 +249,11 @@ def process_payment(execution_id, correlation_id, payload, fail_after_order=Fals
             "status": "SUCCESS"
         }
 
-    # Marca RUNNING antes da transação.
     update_execution(execution_id, status="RUNNING", step="start")
 
     try:
         # ===== TRANSAÇÃO ATÔMICA: 3 INSERTs, 1 commit no final =====
 
-        # ----- Passo 1: criar pedido -----
-        # Note: update_execution chamado DENTRO da transação principal!
-        # Funciona porque ops está em outro arquivo, sem competir.
         update_execution(execution_id, status="RUNNING", step="create_order")
         order_id = new_id("ord")
         conn.execute(
@@ -195,11 +262,10 @@ def process_payment(execution_id, correlation_id, payload, fail_after_order=Fals
             (order_id, payment_id, customer_id, amount, now_iso())
         )
 
-        # Falha simulada (continua aqui, como no Bloco 5).
+        # Falha simulada (útil pra testar retry).
         if fail_after_order:
             raise RuntimeError("falha simulada após criar pedido")
 
-        # ----- Passo 2: lançamento financeiro -----
         update_execution(execution_id, status="RUNNING", step="create_financial_entry")
         entry_id = new_id("fin")
         conn.execute(
@@ -208,7 +274,6 @@ def process_payment(execution_id, correlation_id, payload, fail_after_order=Fals
             (entry_id, order_id, amount, now_iso())
         )
 
-        # ----- Passo 3: marcar como processado -----
         update_execution(execution_id, status="RUNNING", step="mark_processed")
         conn.execute(
             "INSERT INTO payments_processed (payment_id, order_id, financial_entry_id, created_at) "
@@ -216,7 +281,6 @@ def process_payment(execution_id, correlation_id, payload, fail_after_order=Fals
             (payment_id, order_id, entry_id, now_iso())
         )
 
-        # UM commit no final faz tudo virar real ao mesmo tempo.
         conn.commit()
         conn.close()
 
@@ -231,15 +295,51 @@ def process_payment(execution_id, correlation_id, payload, fail_after_order=Fals
             "status": "SUCCESS"
         }
 
-    except Exception as e:
-        # rollback desfaz qualquer INSERT em rascunho no banco de negócio.
+    # ORDEM CRÍTICA: IntegrityError ANTES de Exception genérico.
+    # IntegrityError é subclasse de Exception; se a ordem invertesse,
+    # Exception engoliria tudo.
+    except sqlite3.IntegrityError as e:
+        # Race condition: outra thread venceu a corrida.
+        # Rollback desfaz nosso rascunho; consulta o que a vencedora
+        # gravou e devolve como replay idempotente (race loser).
         conn.rollback()
         conn.close()
 
-        # Marca FAILED no banco de observabilidade. O step que estava
-        # ANTES da chamada do FAILED já está gravado em executions
-        # (pelo update_execution anterior — aquele que rolou junto
-        # com cada passo).
+        aux = get_db()
+        existing = aux.execute(
+            "SELECT order_id, financial_entry_id "
+            "FROM payments_processed WHERE payment_id = ?",
+            (payment_id,)
+        ).fetchone()
+        aux.close()
+
+        if existing:
+            update_execution(execution_id,
+                             status="SUCCESS", step="idempotent_race_loser")
+            print(f"[{execution_id}] race loser de {payment_id} -> {existing['order_id']}")
+            return 200, {
+                "execution_id": execution_id,
+                "correlation_id": correlation_id,
+                "order_id": existing["order_id"],
+                "financial_entry_id": existing["financial_entry_id"],
+                "idempotent_replay": True,
+                "race_loser": True,
+                "status": "SUCCESS"
+            }
+
+        # Improvável: violação de constraint mas o registro não está lá.
+        update_execution(execution_id,
+                         status="FAILED", error_message=f"integrity error: {e}")
+        return 500, {
+            "execution_id": execution_id,
+            "correlation_id": correlation_id,
+            "status": "FAILED",
+            "error": f"integrity error: {e}"
+        }
+
+    except Exception as e:
+        conn.rollback()
+        conn.close()
         update_execution(execution_id, status="FAILED", error_message=str(e))
         print(f"[{execution_id}] FAILED (rolled back): {e}")
         return 500, {
@@ -250,13 +350,22 @@ def process_payment(execution_id, correlation_id, payload, fail_after_order=Fals
         }
 
 
+# =====================================================================
+# Endpoints
+# =====================================================================
+
 @app.get("/health")
 def health():
+    """Liveness probe. Aberto (sem auth) — convenção comum."""
     return jsonify({"status": "ok", "port": APP_PORT}), 200
 
 
 @app.post("/webhook")
 def webhook():
+    auth_error = check_auth()
+    if auth_error:
+        return auth_error
+
     payload = request.get_json(silent=True)
     if not payload:
         return jsonify({"error": "missing JSON"}), 400
@@ -266,9 +375,11 @@ def webhook():
         return jsonify({"error": "missing payment_id"}), 400
 
     execution_id   = new_id("exec")
+    # correlation_id vem do cliente (n8n) ou geramos um.
+    # Mesma jornada → mesmo correlation_id em todas as tentativas.
     correlation_id = payload.get("correlation_id") or new_id("corr")
 
-    # Cria execução em PENDING no banco de observabilidade.
+    # Cria execução em PENDING.
     ops = get_ops_db()
     ops.execute(
         "INSERT INTO executions "
@@ -289,10 +400,14 @@ def webhook():
 @app.post("/retry/<execution_id>")
 def retry_execution(execution_id):
     """
-    Retenta execução que falhou.
-    Cria execução NOVA, mantém o correlation_id original.
+    Retenta uma execução que falhou.
+    Cria execução NOVA, mantém correlation_id original.
+    Cliente reenvia customer_id/amount no body.
     """
-    # Busca a execução original no banco de observabilidade.
+    auth_error = check_auth()
+    if auth_error:
+        return auth_error
+
     ops = get_ops_db()
     row = ops.execute(
         "SELECT * FROM executions WHERE execution_id = ?",
@@ -311,7 +426,7 @@ def retry_execution(execution_id):
         }), 200
 
     payload = request.get_json(silent=True) or {}
-    payload["payment_id"] = row["payment_id"]
+    payload["payment_id"] = row["payment_id"]   # força mesmo payment_id
 
     new_exec_id = new_id("exec")
     ops = get_ops_db()
@@ -325,6 +440,9 @@ def retry_execution(execution_id):
     ops.commit()
     ops.close()
 
+    # No retry NÃO passamos fail_after_order — se a falha era simulada,
+    # iria entrar em loop. Em produção real, retry assume que a falha
+    # foi transitória.
     status_code, body = process_payment(
         new_exec_id, row["correlation_id"], payload, fail_after_order=False
     )
@@ -334,7 +452,7 @@ def retry_execution(execution_id):
 
 @app.get("/executions/<execution_id>")
 def get_execution(execution_id):
-    """Consulta uma execução pelo id (no banco de observabilidade)."""
+    """Consulta status de uma execução. Aberto (sem auth)."""
     ops = get_ops_db()
     row = ops.execute(
         "SELECT * FROM executions WHERE execution_id = ?",
@@ -345,6 +463,10 @@ def get_execution(execution_id):
         return jsonify({"error": "not found"}), 404
     return jsonify(dict(row)), 200
 
+
+# =====================================================================
+# Entrada
+# =====================================================================
 
 if __name__ == "__main__":
     init_db()
