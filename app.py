@@ -23,7 +23,6 @@ def get_db():
 
 def init_db():
     conn = get_db()
-    # executescript permite múltiplos comandos numa só chamada.
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS orders (
             order_id     TEXT PRIMARY KEY,   -- nosso id técnico (gerado por nós)
@@ -33,15 +32,37 @@ def init_db():
             created_at   TEXT NOT NULL
         );
 
-        -- A MÁGICA DO BLOCO 3 MORA AQUI.
-        -- payment_id como PRIMARY KEY = garantia ESTRUTURAL do banco.
-        -- Não pode haver duas linhas com o mesmo payment_id.
-        -- Mesmo que nosso código tente, o SQLite recusa (vamos usar isso
-        -- como rede de segurança no Bloco 7).
-        CREATE TABLE IF NOT EXISTS payments_processed (
-            payment_id   TEXT PRIMARY KEY,
+        -- Lançamentos financeiros: o segundo passo de processamento.
+        -- Em produção real, isso poderia ser uma chamada a um sistema
+        -- contábil externo.
+        CREATE TABLE IF NOT EXISTS financial_entries (
+            entry_id     TEXT PRIMARY KEY,
             order_id     TEXT NOT NULL,
+            amount       REAL NOT NULL,
             created_at   TEXT NOT NULL
+        );
+
+        -- payments_processed agora guarda também o financial_entry_id,
+        -- pra conseguir devolver tudo num replay idempotente.
+        CREATE TABLE IF NOT EXISTS payments_processed (
+            payment_id          TEXT PRIMARY KEY,
+            order_id            TEXT NOT NULL,
+            financial_entry_id  TEXT,
+            created_at          TEXT NOT NULL
+        );
+
+        -- Status store: UMA LINHA POR TENTATIVA de processamento.
+        -- Se o cliente retentar 3 vezes, são 3 linhas aqui (3 execution_ids
+        -- distintos, mas o mesmo correlation_id e o mesmo payment_id).
+        CREATE TABLE IF NOT EXISTS executions (
+            execution_id    TEXT PRIMARY KEY,
+            correlation_id  TEXT NOT NULL,
+            payment_id      TEXT NOT NULL,
+            status          TEXT NOT NULL,   -- PENDING, RUNNING, SUCCESS, FAILED
+            step            TEXT,            -- em qual passo está
+            error_message   TEXT,
+            created_at      TEXT NOT NULL,
+            updated_at      TEXT NOT NULL
         );
     """)
     conn.commit()
@@ -49,22 +70,27 @@ def init_db():
 
 
 def now_iso():
-    """
-    Timestamp em UTC, formato ISO 8601.
-    Regra de ouro: SEMPRE armazene timestamps em UTC.
-    Conversão pra fuso local é problema da camada de apresentação.
-    """
     return datetime.now(timezone.utc).isoformat()
 
 
 def new_id(prefix):
-    """
-    Gera id como 'ord_a3f9b2c1'.
-    uuid4 é aleatório (~122 bits) — colisão praticamente impossível.
-    Pegamos só os primeiros 8 chars do hex pra ficar legível no log.
-    Em produção, pode usar o uuid completo.
-    """
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def update_execution(conn, execution_id, status, step=None, error_message=None):
+    """
+    Helper para atualizar uma execução.
+    Recebe a conexão como parâmetro pra reusar a mesma transação.
+    No Bloco 6 vamos mudar isso por uma razão importante (rollback),
+    mas por enquanto basta.
+    """
+    conn.execute(
+        "UPDATE executions "
+        "SET status = ?, step = ?, error_message = ?, updated_at = ? "
+        "WHERE execution_id = ?",
+        (status, step, error_message, now_iso(), execution_id)
+    )
+    conn.commit()
 
 
 @app.get("/health")
@@ -74,9 +100,6 @@ def health():
 
 @app.post("/webhook")
 def webhook():
-    # request.get_json() faz parse do corpo da requisição como JSON.
-    # silent=True devolve None em vez de levantar exceção se o JSON for
-    # inválido. É mais elegante que envolver em try/except.
     payload = request.get_json(silent=True)
     if not payload:
         return jsonify({"error": "missing JSON"}), 400
@@ -88,56 +111,123 @@ def webhook():
     if not payment_id:
         return jsonify({"error": "missing payment_id"}), 400
 
+    # Cada chamada ganha um execution_id NOVO (essa tentativa).
+    # correlation_id pode vir do payload (cliente sofisticado, tipo n8n)
+    # ou geramos um. Várias execuções com o MESMO correlation_id =
+    # várias tentativas da MESMA jornada de negócio.
+    execution_id   = new_id("exec")
+    correlation_id = payload.get("correlation_id") or new_id("corr")
+
     conn = get_db()
 
-    # ===== PASSO 1: VERIFICAR SE JÁ FOI PROCESSADO =====
-    # fetchone() retorna a primeira linha ou None.
-    # Atenção à tupla com 1 elemento: (payment_id,) — a vírgula é
-    # OBRIGATÓRIA. Sem ela, vira string, não tupla.
+    # Cria o registro de execução em PENDING.
+    # PENDING = "aceitei a requisição, ainda não comecei a trabalhar".
+    conn.execute(
+        "INSERT INTO executions "
+        "(execution_id, correlation_id, payment_id, status, step, created_at, updated_at) "
+        "VALUES (?, ?, ?, 'PENDING', NULL, ?, ?)",
+        (execution_id, correlation_id, payment_id, now_iso(), now_iso())
+    )
+    conn.commit()
+
+    # Idempotência ANTES de qualquer trabalho — caminho rápido.
     existing = conn.execute(
-        "SELECT order_id FROM payments_processed WHERE payment_id = ?",
+        "SELECT order_id, financial_entry_id "
+        "FROM payments_processed WHERE payment_id = ?",
         (payment_id,)
     ).fetchone()
 
     if existing:
-        # Já processamos. Devolvemos o order_id antigo.
-        # idempotent_replay=True ajuda o cliente entender o que
-        # aconteceu — útil em logs/dashboards.
+        update_execution(conn, execution_id,
+                         status="SUCCESS", step="idempotent_replay")
         conn.close()
-        print(f"[webhook] replay de {payment_id} -> {existing['order_id']}")
+        print(f"[{execution_id}] replay de {payment_id} -> {existing['order_id']}")
         return jsonify({
+            "execution_id": execution_id,
+            "correlation_id": correlation_id,
             "order_id": existing["order_id"],
-            "payment_id": payment_id,
-            "idempotent_replay": True
+            "financial_entry_id": existing["financial_entry_id"],
+            "idempotent_replay": True,
+            "status": "SUCCESS"
         }), 200
 
-    # ===== PASSO 2: PAGAMENTO NOVO. CRIA PEDIDO. =====
-    order_id = new_id("ord")
-    conn.execute(
-        "INSERT INTO orders (order_id, payment_id, customer_id, amount, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (order_id, payment_id, customer_id, amount, now_iso())
-    )
+    # Marca como RUNNING e começa o trabalho.
+    update_execution(conn, execution_id, status="RUNNING", step="start")
 
-    # ===== PASSO 3: MARCA O PAGAMENTO COMO PROCESSADO =====
-    # Os dois INSERTs compartilham um único commit no final.
-    # Isso já é uma mini-transação atômica: se um deles falhar antes
-    # do commit, nenhum vale (vamos explorar isso a fundo no Bloco 6).
-    conn.execute(
-        "INSERT INTO payments_processed (payment_id, order_id, created_at) "
-        "VALUES (?, ?, ?)",
-        (payment_id, order_id, now_iso())
-    )
+    try:
+        # ----- PASSO 1: criar pedido -----
+        update_execution(conn, execution_id, status="RUNNING", step="create_order")
+        order_id = new_id("ord")
+        conn.execute(
+            "INSERT INTO orders (order_id, payment_id, customer_id, amount, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (order_id, payment_id, customer_id, amount, now_iso())
+        )
+        conn.commit()
 
-    conn.commit()
+        # ----- PASSO 2: criar lançamento financeiro -----
+        update_execution(conn, execution_id, status="RUNNING", step="create_financial_entry")
+        entry_id = new_id("fin")
+        conn.execute(
+            "INSERT INTO financial_entries (entry_id, order_id, amount, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (entry_id, order_id, amount, now_iso())
+        )
+        conn.commit()
+
+        # ----- PASSO 3: marcar pagamento como processado -----
+        update_execution(conn, execution_id, status="RUNNING", step="mark_processed")
+        conn.execute(
+            "INSERT INTO payments_processed (payment_id, order_id, financial_entry_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (payment_id, order_id, entry_id, now_iso())
+        )
+        conn.commit()
+
+        # Tudo certo.
+        update_execution(conn, execution_id, status="SUCCESS", step="done")
+        conn.close()
+
+        print(f"[{execution_id}] SUCCESS: {payment_id} -> order {order_id} + entry {entry_id}")
+        return jsonify({
+            "execution_id": execution_id,
+            "correlation_id": correlation_id,
+            "order_id": order_id,
+            "financial_entry_id": entry_id,
+            "idempotent_replay": False,
+            "status": "SUCCESS"
+        }), 201
+
+    except Exception as e:
+        # Algum INSERT falhou. Marcamos a execução como FAILED.
+        # NOTA: por enquanto NÃO temos rollback. O que já foi commitado
+        # antes da falha vai ficar no banco. Isso é o pesadelo que o
+        # Bloco 5 vai demonstrar e o Bloco 6 vai corrigir.
+        update_execution(conn, execution_id,
+                         status="FAILED", error_message=str(e))
+        conn.close()
+        print(f"[{execution_id}] FAILED: {e}")
+        return jsonify({
+            "execution_id": execution_id,
+            "correlation_id": correlation_id,
+            "status": "FAILED",
+            "error": str(e)
+        }), 500
+
+
+@app.get("/executions/<execution_id>")
+def get_execution(execution_id):
+    """Consulta o estado de uma execução por id."""
+    conn = get_db()
+    row = conn.execute(
+        "SELECT * FROM executions WHERE execution_id = ?",
+        (execution_id,)
+    ).fetchone()
     conn.close()
-
-    print(f"[webhook] criei pedido {order_id} para payment {payment_id}")
-    return jsonify({
-        "order_id": order_id,
-        "payment_id": payment_id,
-        "idempotent_replay": False
-    }), 201   # 201 Created — convenção HTTP pra "criei algo novo"
+    if not row:
+        return jsonify({"error": "not found"}), 404
+    # dict(row) funciona porque definimos row_factory = sqlite3.Row.
+    return jsonify(dict(row)), 200
 
 
 if __name__ == "__main__":
