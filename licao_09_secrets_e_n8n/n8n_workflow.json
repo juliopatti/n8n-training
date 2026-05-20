@@ -1,0 +1,87 @@
+{
+  "name": "Pagamento Lab",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "trigger-node-001",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const randomHex = (n) => Array.from({length: n}, () =>\n  Math.floor(Math.random() * 16).toString(16)).join('');\n\nreturn [{\n  json: {\n    payment_id: \"pay_n8n_\" + randomHex(6),\n    customer_id: \"cus_n8n_001\",\n    amount: 250.00,\n    correlation_id: \"corr_n8n_\" + randomHex(8)\n  }\n}];"
+      },
+      "id": "code-node-001",
+      "name": "Gerar IDs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://host.docker.internal:8000/webhook",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer change-me"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "retry": {
+            "retryOnFail": true,
+            "maxTries": 3,
+            "waitBetweenTries": 1000
+          }
+        }
+      },
+      "id": "http-node-001",
+      "name": "POST /webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Gerar IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gerar IDs": {
+      "main": [
+        [
+          {
+            "node": "POST /webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {},
+  "tags": []
+}
