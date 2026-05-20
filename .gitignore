@@ -4,3 +4,5 @@ __pycache__/
 *.db
 .env
 n8n-data/
+*.db-wal
+*.db-shm
